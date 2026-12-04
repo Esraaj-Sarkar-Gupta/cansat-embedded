@@ -4,9 +4,9 @@
 
 static const char *TAG = "SERVO";
 
-#define SERVO_LEDC_TIMER    LEDC_TIMER_1
+#define SERVO_LEDC_TIMER    LEDC_TIMER_0
 #define SERVO_LEDC_MODE     LEDC_LOW_SPEED_MODE
-#define SERVO_LEDC_CHANNEL  LEDC_CHANNEL_0
+#define SERVO_LEDC_CHANNEL  LEDC_CHANNEL_1
 #define SERVO_FREQ_HZ       50                  /* 20,000 us period */
 #define SERVO_RES_BITS      LEDC_TIMER_13_BIT   /* 8192 ticks -> ~2.44 us/tick */
 

@@ -1,6 +1,7 @@
 #include <inttypes.h>
 
 #include "command_parser.h"
+#include "driver/gpio.h"
 #include "esp_err.h"
 #include "esp_log.h"
 #include "espnow.h"
@@ -9,8 +10,6 @@
 #include "led_strip.h"
 #include "sensors.h"
 #include "servo.h"
-
-#include "driver/gpio.h"
 
 #define DISCOVERY_PERIOD_MS 5000
 #define LED_PULSE_MS        80
@@ -65,14 +64,13 @@ static void process_message(const espnow_message_t *message)
 
 void app_main(void)
 {
-    
     configure_led();
     command_state_init(&cmd_state);
     ESP_ERROR_CHECK(servo_init());
+
     /* Initialize all sensors & spawn unified 20 Hz polling task */
     ESP_ERROR_CHECK(sensors_init());
     ESP_ERROR_CHECK(sensors_start_task());
-    
 
     /* Initialize ESP-NOW link */
     ESP_ERROR_CHECK(espnow_init());
@@ -115,6 +113,11 @@ void app_main(void)
             last_telemetry = now;
         }
 
+        espnow_message_t message;
+        while (espnow_receive(&message, pdMS_TO_TICKS(20)) == pdPASS) {
+            process_message(&message);
+        }
+
         /* Handle remote calibration command ("1,calibrate pocketcube" or "1,calibrate all") */
         if (cmd_state.pending_actions & ACTION_CALIBRATE) {
             esp_err_t cal_err = sensors_calibrate_all();
@@ -123,21 +126,13 @@ void app_main(void)
                         cal_err == ESP_OK ? "CAL DONE" : "ERR: calibration failed");
         }
 
-        if (cmd_state.pending_actions & ACTION_DEPLOY_BOOM) {
-            // fire boom mechanism here
-            cmd_state.pending_actions &= ~ACTION_DEPLOY_BOOM;
-        }
-
-        espnow_message_t message;
-        while (espnow_receive(&message, pdMS_TO_TICKS(20)) == pdPASS) {
-            process_message(&message);
-        }
+        /* Handle remote boom deployment ("1,mec deploy boom") */
         if (cmd_state.pending_actions & ACTION_DEPLOY_BOOM) {
             ESP_LOGI(TAG, "Deploying magnetometer boom...");
-            servo_set_angle(90);                  // Adjust release angle (e.g., 90 or 180 deg) for your latch
-            vTaskDelay(pdMS_TO_TICKS(600));       // Wait for GH-S37D (~0.08 s/60 deg) to finish travel
+            servo_set_angle(90);                  // Adjust release angle (0-180 deg) for your latch
+            vTaskDelay(pdMS_TO_TICKS(600));       // Wait for GH-S37D to finish travel
             servo_release();                      // Cut PWM idle current once unlatched
-            telemetry.mech_state |= (1u << 2);    // Bit 2 = boom deployed (matches espnow.h)
+            telemetry.mech_state |= (1u << 2);    // Bit 2 = boom deployed
             cmd_state.pending_actions &= ~ACTION_DEPLOY_BOOM;
             espnow_send(ESPNOW_MESSAGE_RESPONSE, 0, "BOOM DEPLOYED");
         }
