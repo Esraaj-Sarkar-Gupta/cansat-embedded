@@ -23,6 +23,7 @@
 #define MPU6500_REG_PWR_MGMT_1     0x6B
 #define MPU6500_REG_WHO_AM_I       0x75
 
+#define MPU6500_REG_INT_PIN_CFG    0x37
 #define MPU6500_WHO_AM_I_VALUE     0x70
 
 /* Sensor configuration */ 
@@ -54,4 +55,9 @@ esp_err_t mpu6500_init(
 esp_err_t mpu6500_read(
     i2c_master_dev_handle_t device,
     mpu6500_data_t *data
+);
+
+esp_err_t mpu6500_calibrate(
+    i2c_master_dev_handle_t device,
+    uint16_t samples
 );

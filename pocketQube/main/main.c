@@ -1,22 +1,21 @@
-/* Symmetric two-board ESP-NOW demo. Flash the same image to both boards. */
-
 #include <inttypes.h>
 
 #include "command_parser.h"
 #include "esp_err.h"
-#include "esp_timer.h"
 #include "esp_log.h"
 #include "espnow.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "led_strip.h"
+#include "sensors.h"
+#include "servo.h"
 
+#include "driver/gpio.h"
 
 #define DISCOVERY_PERIOD_MS 5000
-#define COMMAND_PERIOD_MS 2000
-#define LED_PULSE_MS 80
-#define LED_GPIO 48 /* ESP32-S3 dev boards with a WS2812 */
+#define LED_PULSE_MS        80
+#define LED_GPIO            48
 #define TELEMETRY_PERIOD_MS 250
-
 
 static const char *TAG = "P2P_APP";
 static led_strip_handle_t led_strip;
@@ -48,20 +47,6 @@ static void pulse_led(void)
     ESP_ERROR_CHECK(led_strip_clear(led_strip));
 }
 
-
-static void fill_dummy_telemetry(telemetry_data_t *t, const command_state_t *cmd)
-{
-    t->op_mode = cmd->op_mode;
-    t->cmd_count = cmd->count;
-    snprintf(t->cmd_echo, sizeof(t->cmd_echo), "%s", cmd->echo);
-    t->timestamp_ms = (uint32_t)(esp_timer_get_time() / 1000);
-
-    t->battery_voltage = 7.4f;
-    t->gps_lat = 30.123456;
-    t->gps_long = 76.123456;
-    t->imu_ax = 0.1f;  t->imu_ay = 0.2f;  t->imu_az = 9.81f;
-    t->imu_gx = 0.01f; t->imu_gy = 0.02f; t->imu_gz = 0.03f;
-}
 static void process_message(const espnow_message_t *message)
 {
     if (message->type != ESPNOW_MESSAGE_COMMAND) {
@@ -80,20 +65,25 @@ static void process_message(const espnow_message_t *message)
 
 void app_main(void)
 {
+    
     configure_led();
     command_state_init(&cmd_state);
+    ESP_ERROR_CHECK(servo_init());
+    /* Initialize all sensors & spawn unified 20 Hz polling task */
+    ESP_ERROR_CHECK(sensors_init());
+    ESP_ERROR_CHECK(sensors_start_task());
+    
+
+    /* Initialize ESP-NOW link */
     ESP_ERROR_CHECK(espnow_init());
 
     uint32_t discovery_sequence = 0;
-    uint32_t command_sequence = 0;
-
-    TickType_t last_discovery = 0;
-    TickType_t last_command = 0;
-
     uint32_t telemetry_sequence = 0;
+    TickType_t last_discovery = 0;
     TickType_t last_telemetry = 0;
 
     telemetry_data_t telemetry = {0};
+    sensors_status_t sensor_status = {0};
 
     while (true) {
         const TickType_t now = xTaskGetTickCount();
@@ -109,22 +99,28 @@ void app_main(void)
             last_discovery = now;
         }
 
-        if (espnow_peer_available() && now - last_telemetry >= pdMS_TO_TICKS(TELEMETRY_PERIOD_MS)) 
-        {
-            fill_dummy_telemetry(&telemetry, &cmd_state);
+        if (espnow_peer_available() && now - last_telemetry >= pdMS_TO_TICKS(TELEMETRY_PERIOD_MS)) {
+            sensors_populate_telemetry(&telemetry, &cmd_state, &sensor_status);
             esp_err_t err = espnow_send_telemetry(&telemetry, telemetry_sequence);
-
 
             if (err == ESP_OK) {
                 telemetry_sequence++;
-                ESP_LOGI(TAG, "Te lemetry packet sent: %" PRIu32,
-                        telemetry_sequence);
+                ESP_LOGI(TAG, "Telemetry #%" PRIu32 " sent [IMU:%d BARO:%d MAG:%d GNSS:%d]",
+                         telemetry_sequence,
+                         sensor_status.imu_ok, sensor_status.baro_ok,
+                         sensor_status.mag_ok, sensor_status.gnss_fix);
             } else {
-                ESP_LOGE(TAG, "Telemetry transmission failed: %s",
-                        esp_err_to_name(err));
+                ESP_LOGE(TAG, "Telemetry transmission failed: %s", esp_err_to_name(err));
             }
-
             last_telemetry = now;
+        }
+
+        /* Handle remote calibration command ("1,calibrate pocketcube" or "1,calibrate all") */
+        if (cmd_state.pending_actions & ACTION_CALIBRATE) {
+            esp_err_t cal_err = sensors_calibrate_all();
+            cmd_state.pending_actions &= ~ACTION_CALIBRATE;
+            espnow_send(ESPNOW_MESSAGE_RESPONSE, 0,
+                        cal_err == ESP_OK ? "CAL DONE" : "ERR: calibration failed");
         }
 
         if (cmd_state.pending_actions & ACTION_DEPLOY_BOOM) {
@@ -133,8 +129,17 @@ void app_main(void)
         }
 
         espnow_message_t message;
-        if (espnow_receive(&message, pdMS_TO_TICKS(100)) == pdPASS) {
+        while (espnow_receive(&message, pdMS_TO_TICKS(20)) == pdPASS) {
             process_message(&message);
+        }
+        if (cmd_state.pending_actions & ACTION_DEPLOY_BOOM) {
+            ESP_LOGI(TAG, "Deploying magnetometer boom...");
+            servo_set_angle(90);                  // Adjust release angle (e.g., 90 or 180 deg) for your latch
+            vTaskDelay(pdMS_TO_TICKS(600));       // Wait for GH-S37D (~0.08 s/60 deg) to finish travel
+            servo_release();                      // Cut PWM idle current once unlatched
+            telemetry.mech_state |= (1u << 2);    // Bit 2 = boom deployed (matches espnow.h)
+            cmd_state.pending_actions &= ~ACTION_DEPLOY_BOOM;
+            espnow_send(ESPNOW_MESSAGE_RESPONSE, 0, "BOOM DEPLOYED");
         }
     }
 }

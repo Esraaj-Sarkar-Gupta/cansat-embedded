@@ -31,31 +31,41 @@ static void serial_raw(const char *kind, const char *text)
     snprintf(line, sizeof(line), "%s%s", kind, text);
     serial_line(line);
 }
-
 static void emit_telemetry(const telemetry_data_t *t)
 {
     char line[1200];
-    float speed = 0.0f;
+    static float filtered_vspeed = 0.0f;
+    float raw_speed = 0.0f;
     int64_t now = esp_timer_get_time();
-    if (previous_altitude_us && now > previous_altitude_us)
-        speed = (t->altitude_m - previous_altitude) / ((now - previous_altitude_us) / 1000000.0f);
+
+    if (previous_altitude_us && now > previous_altitude_us) {
+        float dt = (now - previous_altitude_us) / 1000000.0f;
+        if (dt > 0.05f && dt < 2.0f) {
+            raw_speed = (t->altitude_m - previous_altitude) / dt;
+            /* Low-pass filter vertical speed (alpha = 0.15 @ 4 Hz -> ~0.11 Hz cutoff) */
+            filtered_vspeed = 0.15f * raw_speed + 0.85f * filtered_vspeed;
+        }
+    }
     previous_altitude = t->altitude_m;
     previous_altitude_us = now;
+
     float axg = t->imu_ax / 9.80665f, ayg = t->imu_ay / 9.80665f, azg = t->imu_az / 9.80665f;
     float atotal = sqrtf(axg * axg + ayg * ayg + azg * azg);
     float heading = atan2f(-t->mag_y, t->mag_x) * (180.0f / PI_F);
     if (heading < 0) heading += 360.0f;
     float roll = atan2f(t->imu_ay, t->imu_az) * (180.0f / PI_F);
     float pitch = atan2f(-t->imu_ax, sqrtf(t->imu_ay * t->imu_ay + t->imu_az * t->imu_az)) * (180.0f / PI_F);
+
     snprintf(line, sizeof(line),
         "Rel_alt_m:%.2f,GPS_rel_alt_m:%.2f,VSpeed_mps:%.2f,Pressure_hPa:%.2f,BMP_temp_C:%.2f,"
         "Battery_V:%.2f,Current_mA:%.1f,Ax_g:%.3f,Ay_g:%.3f,Az_g:%.3f,Atotal_g:%.3f,"
         "Gx_dps:%.2f,Gy_dps:%.2f,Gz_dps:%.2f,Roll_deg:%.1f,Pitch_deg:%.1f,Heading_deg:%.1f,"
         "Mx_uT:%.1f,My_uT:%.1f,Mz_uT:%.1f,Sats:%u,Lat:%.7f,Lon:%.7f,GPS_alt_m:%.2f,"
         "HDOP:0,Temperature_C:%.2f,Packet:%lu,Mode:%u,Cmd_count:%u,Author:%u",
-        t->altitude_m, t->gnss_alt_m, speed, t->pressure_pa / 100.0f, t->temperature_c,
+        t->altitude_m, t->gnss_alt_m, filtered_vspeed, t->pressure_pa / 100.0f, t->temperature_c,
         t->battery_voltage, t->battery_current_ma, axg, ayg, azg, atotal,
-        t->imu_gx, t->imu_gy, t->imu_gz, roll, pitch, heading, t->mag_x, t->mag_y, t->mag_z,
+        t->imu_gx, t->imu_gy, t->imu_gz, roll, pitch, heading,
+        t->mag_x * 0.1f, t->mag_y * 0.1f, t->mag_z * 0.1f,
         (unsigned)t->gnss_sats, t->gps_lat, t->gps_long, t->gnss_alt_m,
         t->temperature_c, (unsigned long)t->packet_token, (unsigned)t->op_mode,
         (unsigned)t->cmd_count, (unsigned)t->author);
@@ -144,6 +154,7 @@ void app_main(void)
     };
     ESP_ERROR_CHECK(uart_driver_install(PC_UART, 2048, 0, 0, NULL, 0));
     ESP_ERROR_CHECK(uart_param_config(PC_UART, &config));
+    esp_log_level_set("GS_ESPNOW", ESP_LOG_WARN);
     ESP_ERROR_CHECK(espnow_init());
     xTaskCreate(serial_task, "pc_serial", 3072, NULL, 5, NULL);
     serial_raw("INFO: ", "ground station ready at 115200 baud; waiting for telemetry");

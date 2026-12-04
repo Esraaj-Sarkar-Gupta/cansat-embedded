@@ -118,7 +118,7 @@ def main() -> None:
     )
     api.bind_window(window)
     try:
-        webview.start(debug=False)
+        webview.start(gui='qt', debug=False)
     finally:
         api.disconnect_serial()
 
