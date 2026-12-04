@@ -1,19 +1,34 @@
+import os
+import csv
 import sys
 import time
 import math
 import random
+from datetime import datetime
 from collections import deque
 import serial
 import serial.tools.list_ports
 
-from PySide6.QtCore import Qt, QThread, Signal, QPointF, QMargins
-from PySide6.QtGui import QPainter, QColor, QFont
+from PySide6.QtCore import Qt, QThread, Signal, QPointF, QMargins, QUrl
+from PySide6.QtGui import QPainter, QColor, QFont, QDesktopServices
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QGridLayout, QLabel, QPushButton, QComboBox, QTextEdit, QFrame,
     QLineEdit, QGroupBox, QSizePolicy
 )
 from PySide6.QtCharts import QChart, QChartView, QLineSeries, QValueAxis
+
+
+CSV_COLUMNS = [
+    "PC_Time", "Elapsed_s", "Author", "Mode", "Packet", "Cmd_count",
+    "Rel_alt_m", "GPS_rel_alt_m", "VSpeed_mps", "Pressure_hPa", "BMP_temp_C", "Temperature_C",
+    "Battery_V", "Current_mA",
+    "Ax_g", "Ay_g", "Az_g", "Atotal_g",
+    "Gx_dps", "Gy_dps", "Gz_dps",
+    "Roll_deg", "Pitch_deg", "Heading_deg",
+    "Mx_uT", "My_uT", "Mz_uT",
+    "Sats", "Lat", "Lon", "GPS_alt_m", "HDOP"
+]
 
 
 # ==========================================
@@ -31,6 +46,9 @@ class SerialWorker(QThread):
         self.simulate = simulate
         self._running = True
         self.ser = None
+        self.start_time = time.time()
+
+    def reset_clock(self):
         self.start_time = time.time()
 
     def stop(self):
@@ -68,7 +86,7 @@ class SerialWorker(QThread):
 
     def run(self):
         if self.simulate:
-            self.status_changed.emit("Connected (SIMULATION - 4 Hz)")
+            self.status_changed.emit("Connected (SIM - 4 Hz)")
             pkt = 0
             while self._running:
                 t = time.time() - self.start_time
@@ -115,7 +133,7 @@ class SerialWorker(QThread):
 
         try:
             self.ser = serial.Serial(self.port, self.baudrate, timeout=0.1)
-            self.status_changed.emit(f"Connected: {self.port} @ {self.baudrate}")
+            self.status_changed.emit(f"Connected: {self.port}")
             while self._running:
                 raw_bytes = self.ser.readline()
                 if not raw_bytes:
@@ -202,7 +220,7 @@ class MultiTelemetryChart(QChartView):
 
         self.setChart(self.chart)
         self.setRenderHint(QPainter.Antialiasing)
-        self.setMinimumHeight(110)
+        self.setMinimumHeight(105)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
     def add_values(self, t_sec: float, values: dict[str, float]):
@@ -231,6 +249,8 @@ class MultiTelemetryChart(QChartView):
         for name, buf in self.buffers.items():
             buf.clear()
             self.series_map[name].clear()
+        self.axis_x.setRange(0.0, 10.0)
+        self.axis_y.setRange(0.0, 1.0)
 
 
 # ==========================================
@@ -246,12 +266,23 @@ class GroundStationUI(QMainWindow):
             QPushButton { background-color: #2563EB; color: white; border-radius: 3px; padding: 3px 8px; font-weight: bold; font-size: 11px; }
             QPushButton:hover { background-color: #1D4ED8; }
             QPushButton#danger { background-color: #DC2626; }
+            QPushButton#danger:hover { background-color: #B91C1C; }
+            QPushButton#success { background-color: #16A34A; }
+            QPushButton#success:hover { background-color: #15803D; }
+            QPushButton#warn { background-color: #D97706; }
+            QPushButton#warn:hover { background-color: #B45309; }
             QComboBox, QLineEdit { background-color: #1E293B; border: 1px solid #334155; padding: 3px 6px; border-radius: 3px; color: #F8FAFC; }
             QTextEdit { background-color: #020617; border: 1px solid #334155; font-family: 'Consolas', monospace; font-size: 11px; }
             QGroupBox { border: 1px solid #334155; border-radius: 4px; margin-top: 6px; padding: 4px; font-weight: bold; font-size: 11px; }
             QGroupBox::title { subcontrol-origin: margin; left: 8px; padding: 0 3px; color: #94A3B8; }
         """)
         self.worker = None
+        self.log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+        os.makedirs(self.log_dir, exist_ok=True)
+        self.csv_file = None
+        self.csv_writer = None
+        self.logged_rows = 0
+
         self.setup_ui()
 
     def setup_ui(self):
@@ -261,9 +292,9 @@ class GroundStationUI(QMainWindow):
         root.setContentsMargins(6, 4, 6, 4)
         root.setSpacing(4)
 
-        # --- 1. TOP TOOLBAR ---
+        # --- 1. TOP TOOLBAR (Connection, Filter, Logging & Reset) ---
         top = QHBoxLayout()
-        top.setSpacing(6)
+        top.setSpacing(5)
         self.port_combo = QComboBox()
         self.refresh_ports()
 
@@ -276,20 +307,42 @@ class GroundStationUI(QMainWindow):
         self.btn_connect = QPushButton("Connect")
         self.btn_connect.clicked.connect(self.toggle_connection)
 
-        btn_sim = QPushButton("Simulate 4Hz")
+        btn_sim = QPushButton("Sim 4Hz")
         btn_sim.clicked.connect(lambda: self.start_worker(simulate=True))
 
         self.plot_filter = QComboBox()
         self.plot_filter.addItems(["All Vehicles", "PocketQube (1)", "CanSat (2)"])
         self.plot_filter.currentIndexChanged.connect(self.clear_plots)
 
+        # CSV Logging Controls
+        self.btn_log = QPushButton("Start CSV Log")
+        self.btn_log.setObjectName("success")
+        self.btn_log.clicked.connect(self.toggle_csv_logging)
+
+        btn_open_logs = QPushButton("Logs Folder")
+        btn_open_logs.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(self.log_dir)))
+
+        # Session Reset Control
+        btn_reset = QPushButton("Reset Session")
+        btn_reset.setObjectName("warn")
+        btn_reset.clicked.connect(self.reset_session)
+
+        self.lbl_log_status = QLabel("Log: OFF")
+        self.lbl_log_status.setStyleSheet("color: #94A3B8; font-weight: bold;")
+
         self.lbl_status = QLabel("Disconnected")
         self.lbl_status.setStyleSheet("color: #94A3B8; font-weight: bold;")
 
-        for w in [QLabel("Port:"), self.port_combo, QLabel("Baud:"), self.baud_combo,
-                  btn_refresh, self.btn_connect, btn_sim, QLabel("Filter:"), self.plot_filter]:
+        for w in [
+            QLabel("Port:"), self.port_combo, QLabel("Baud:"), self.baud_combo,
+            btn_refresh, self.btn_connect, btn_sim,
+            QLabel("Filter:"), self.plot_filter,
+            self.btn_log, btn_open_logs, btn_reset
+        ]:
             top.addWidget(w)
         top.addStretch()
+        top.addWidget(self.lbl_log_status)
+        top.addWidget(QLabel("|"))
         top.addWidget(self.lbl_status)
         root.addLayout(top)
 
@@ -323,7 +376,7 @@ class GroundStationUI(QMainWindow):
             self.kpis[key] = v_lbl
         root.addLayout(kpi_row)
 
-        # --- 3. UNIFIED 4x3 REAL-TIME PLOT MATRIX (ALL 12 CHARTS ON 1 PAGE) ---
+        # --- 3. UNIFIED 3x4 REAL-TIME PLOT MATRIX (ALL 12 CHARTS ON 1 PAGE) ---
         grid = QGridLayout()
         grid.setSpacing(4)
 
@@ -412,6 +465,68 @@ class GroundStationUI(QMainWindow):
         bottom.addWidget(log_box, stretch=2)
         root.addLayout(bottom)
 
+    # ------------------------------------------
+    # LOGGING & RESET METHODS
+    # ------------------------------------------
+    def toggle_csv_logging(self):
+        if self.csv_file is not None:
+            self.stop_csv_logging()
+        else:
+            self.start_csv_logging()
+
+    def start_csv_logging(self):
+        self.stop_csv_logging()
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        filepath = os.path.join(self.log_dir, f"telemetry_{stamp}.csv")
+        self.csv_file = open(filepath, mode="w", newline="", encoding="utf-8")
+        self.csv_writer = csv.DictWriter(self.csv_file, fieldnames=CSV_COLUMNS, extrasaction="ignore")
+        self.csv_writer.writeheader()
+        self.csv_file.flush()
+        self.logged_rows = 0
+
+        self.btn_log.setText("Stop CSV Log")
+        self.btn_log.setObjectName("danger")
+        self.btn_log.style().polish(self.btn_log)
+        self.lbl_log_status.setText("Log: 0 rows")
+        self.lbl_log_status.setStyleSheet("color: #4ADE80; font-weight: bold;")
+        self.append_log("#4ADE80", f"INFO: CSV logging started -> {os.path.basename(filepath)}")
+
+    def stop_csv_logging(self):
+        if self.csv_file is not None:
+            name = os.path.basename(self.csv_file.name)
+            self.csv_file.flush()
+            self.csv_file.close()
+            self.csv_file = None
+            self.csv_writer = None
+            self.append_log("#94A3B8", f"INFO: CSV log saved ({self.logged_rows} rows) -> {name}")
+
+        self.btn_log.setText("Start CSV Log")
+        self.btn_log.setObjectName("success")
+        self.btn_log.style().polish(self.btn_log)
+        self.lbl_log_status.setText("Log: OFF")
+        self.lbl_log_status.setStyleSheet("color: #94A3B8; font-weight: bold;")
+
+    def reset_session(self):
+        """Clears all charts, KPIs, console, resets timebase, and rotates CSV log if active."""
+        was_logging = self.csv_file is not None
+        if was_logging:
+            self.stop_csv_logging()
+
+        self.clear_plots()
+        for v_lbl in self.kpis.values():
+            v_lbl.setText("--")
+        self.console.clear()
+
+        if self.worker:
+            self.worker.reset_clock()
+
+        self.append_log("#FBBF24", "INFO: Session reset (plots, KPIs, and timebase cleared)")
+        if was_logging:
+            self.start_csv_logging()
+
+    # ------------------------------------------
+    # SERIAL & UI HANDLERS
+    # ------------------------------------------
     def refresh_ports(self):
         self.port_combo.clear()
         ports = [p.device for p in serial.tools.list_ports.comports()]
@@ -434,6 +549,10 @@ class GroundStationUI(QMainWindow):
         self.btn_connect.setText("Disconnect")
         self.btn_connect.setObjectName("danger")
         self.btn_connect.style().polish(self.btn_connect)
+
+        # Auto-start CSV log on live serial connection if not already logging
+        if not simulate and self.csv_file is None:
+            self.start_csv_logging()
 
     def stop_worker(self):
         if self.worker:
@@ -462,6 +581,18 @@ class GroundStationUI(QMainWindow):
             c.clear_all()
 
     def on_telemetry(self, t: float, d: dict):
+        # Write every valid telemetry packet to CSV regardless of visual plot filter
+        if self.csv_writer is not None:
+            row = {
+                "PC_Time": datetime.now().isoformat(timespec="milliseconds"),
+                "Elapsed_s": f"{t:.3f}",
+                **d,
+            }
+            self.csv_writer.writerow(row)
+            self.csv_file.flush()
+            self.logged_rows += 1
+            self.lbl_log_status.setText(f"Log: {self.logged_rows} rows")
+
         filt = self.plot_filter.currentIndex()
         if filt == 1 and d["Author"] != 1:
             return
@@ -497,6 +628,7 @@ class GroundStationUI(QMainWindow):
 
     def closeEvent(self, event):
         self.stop_worker()
+        self.stop_csv_logging()
         event.accept()
 
 
