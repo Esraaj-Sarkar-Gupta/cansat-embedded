@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 CanSat / PocketQube Telemetry Log Plotter & Stats Generator
-Usage: python3 run_logs.py <file_name.csv>
+Usage: python3 run_logs-v4.py <file_name.csv>
 """
 
 import argparse
@@ -42,26 +42,26 @@ CURVE_COLORS = [
     "#911eb4",  # Vivid Purple
     "#42d4f4",  # Cyan
     "#f032e6",  # Magenta
-    "#bfef45",  # Lime
-    "#fabed4",  # Rose
+    "#808000",  # Olive
     "#469990",  # Teal
-    "#dcbeff",  # Lavender
     "#9a6324",  # Sienna Brown
     "#800000",  # Maroon
-    "#808000",  # Olive
     "#000075",  # Navy
-    "#e6beff",  # Orchid
     "#ff6f61",  # Coral
     "#2a9d8f",  # Persian Green
     "#e9c46a",  # Saffron
     "#6a4c93",  # Indigo
+    "#d62828",  # Firebrick
+    "#1d3557",  # Steel Navy
+    "#b5179e",  # Berry
+    "#3a86ff",  # Azure
 ]
 
 # Columns used as axes, identifiers, or non-plotted metadata
 EXCLUDE_COLS = {"PC_Time", "Elapsed_s", "Author"}
 
 
-def get_color_for_col(col_name: str, col_index: int) -> str:
+def get_color_for_col(col_index: int) -> str:
     """Return a deterministic, distinct hex color for each telemetry column."""
     return CURVE_COLORS[col_index % len(CURVE_COLORS)]
 
@@ -76,6 +76,155 @@ def is_changing(series: pd.Series, tol: float = 1e-9) -> bool:
 
 def sanitize_filename(name: str) -> str:
     return "".join(c if c.isalnum() or c in ("_", "-") else "_" for c in name)
+
+
+def get_valid_gps_df(df: pd.DataFrame) -> pd.DataFrame:
+    """Filter rows with a valid GPS coordinate fix (excluding 0,0 no-fix placeholders)."""
+    if "Lat" not in df.columns or "Lon" not in df.columns:
+        return df.iloc[0:0].copy()
+
+    mask = (
+        df["Lat"].notna()
+        & df["Lon"].notna()
+        & ~((df["Lat"].abs() < 1e-6) & (df["Lon"].abs() < 1e-6))
+    )
+    if "Sats" in df.columns and (df["Sats"].fillna(0) > 0).any():
+        mask = mask & (df["Sats"].fillna(0) > 0)
+
+    return df.loc[mask].copy()
+
+
+def haversine_m(lat1: np.ndarray, lon1: np.ndarray, lat2: np.ndarray, lon2: np.ndarray) -> np.ndarray:
+    """Compute great-circle distance in meters between arrays/scalars of (lat, lon) in degrees."""
+    r_earth = 6371000.0
+    phi1 = np.radians(lat1)
+    phi2 = np.radians(lat2)
+    dphi = np.radians(lat2 - lat1)
+    dlambda = np.radians(lon2 - lon1)
+
+    a = np.sin(dphi / 2.0) ** 2 + np.cos(phi1) * np.cos(phi2) * (np.sin(dlambda / 2.0) ** 2)
+    c = 2.0 * np.arctan2(np.sqrt(a), np.sqrt(1.0 - a))
+    return r_earth * c
+
+
+def compute_gps_motion(df: pd.DataFrame) -> dict:
+    """
+    Compute total distance moved (cumulative path length) and net displacement
+    (start-to-end straight-line distance) in both 2D horizontal and 3D (including altitude).
+    """
+    gps_df = get_valid_gps_df(df)
+    if len(gps_df) < 2:
+        return {"available": False, "valid_fixes": len(gps_df)}
+
+    lats = gps_df["Lat"].to_numpy(dtype=float)
+    lons = gps_df["Lon"].to_numpy(dtype=float)
+
+    step_horiz = haversine_m(lats[:-1], lons[:-1], lats[1:], lons[1:])
+    total_horiz_m = float(np.sum(step_horiz))
+    net_horiz_m = float(haversine_m(lats[0], lons[0], lats[-1], lons[-1]))
+
+    # Choose best available altitude column for 3D distance/displacement
+    alt_col = None
+    for candidate in ("Rel_alt_m", "GPS_rel_alt_m", "GPS_alt_m"):
+        if candidate in gps_df.columns and gps_df[candidate].notna().sum() >= 2:
+            alt_col = candidate
+            break
+
+    if alt_col is not None:
+        alts = gps_df[alt_col].ffill().bfill().to_numpy(dtype=float)
+        step_vert = np.diff(alts)
+        step_3d = np.sqrt(step_horiz ** 2 + step_vert ** 2)
+        total_3d_m = float(np.sum(step_3d))
+        net_vert_m = float(alts[-1] - alts[0])
+        net_3d_m = float(np.sqrt(net_horiz_m ** 2 + net_vert_m ** 2))
+    else:
+        total_3d_m = None
+        net_3d_m = None
+
+    return {
+        "available": True,
+        "valid_fixes": len(gps_df),
+        "total_horiz_m": total_horiz_m,
+        "net_horiz_m": net_horiz_m,
+        "total_3d_m": total_3d_m,
+        "net_3d_m": net_3d_m,
+        "alt_col": alt_col,
+    }
+
+
+def detect_drop_event(df: pd.DataFrame) -> dict:
+    """
+    Determine drop time as the Elapsed_s timestamp when maximum height is achieved.
+    Prefers Rel_alt_m, falling back to GPS_rel_alt_m or GPS_alt_m.
+    """
+    alt_col = None
+    for candidate in ("Rel_alt_m", "GPS_rel_alt_m", "GPS_alt_m"):
+        if candidate in df.columns and df[candidate].notna().any():
+            alt_col = candidate
+            break
+
+    if alt_col is None:
+        return {"available": False}
+
+    idx_max = df[alt_col].idxmax()
+    max_alt = float(df.loc[idx_max, alt_col])
+    drop_time = float(df.loc[idx_max, "Elapsed_s"])
+    pc_time = str(df.loc[idx_max, "PC_Time"]) if "PC_Time" in df.columns else None
+
+    return {
+        "available": True,
+        "alt_col": alt_col,
+        "max_alt_m": max_alt,
+        "drop_time_s": drop_time,
+        "pc_time": pc_time,
+    }
+
+
+def compute_downward_velocity(df: pd.DataFrame, drop_info: dict) -> dict:
+    """
+    Compute max and average downward velocity after drop time.
+    In telemetry, VSpeed_mps > 0 is upward and VSpeed_mps < 0 is downward,
+    so downward velocity = -VSpeed_mps.
+    """
+    if not drop_info.get("available") or "VSpeed_mps" not in df.columns:
+        return {"available": False}
+
+    t_drop = drop_info["drop_time_s"]
+    # Strictly post-drop samples (or >= t_drop if peak is the final sample)
+    post = df[df["Elapsed_s"] > t_drop].copy()
+    if len(post) == 0:
+        post = df[df["Elapsed_s"] >= t_drop].copy()
+
+    vspeed = post["VSpeed_mps"].dropna()
+    if len(vspeed) == 0:
+        return {"available": False}
+
+    downward = -vspeed  # Positive values indicate downward speed (m/s)
+    max_downward_mps = float(downward.max())
+    avg_downward_mps = float(downward.mean())
+
+    # Also compute average over strictly descending samples (VSpeed_mps < 0)
+    descending_only = downward[downward > 0]
+    avg_descending_only_mps = float(descending_only.mean()) if len(descending_only) > 0 else 0.0
+
+    # Bulk kinematic descent rate: (h_max - h_end) / (t_end - t_drop)
+    alt_col = drop_info["alt_col"]
+    valid_post_alt = post[["Elapsed_s", alt_col]].dropna()
+    if len(valid_post_alt) > 0 and valid_post_alt["Elapsed_s"].iloc[-1] > t_drop:
+        dt = float(valid_post_alt["Elapsed_s"].iloc[-1] - t_drop)
+        dh = float(drop_info["max_alt_m"] - valid_post_alt[alt_col].iloc[-1])
+        bulk_descent_mps = dh / dt
+    else:
+        bulk_descent_mps = None
+
+    return {
+        "available": True,
+        "post_drop_samples": len(vspeed),
+        "max_downward_mps": max_downward_mps,
+        "avg_downward_mps": avg_downward_mps,
+        "avg_descending_only_mps": avg_descending_only_mps,
+        "bulk_descent_mps": bulk_descent_mps,
+    }
 
 
 def compute_packet_loss(df: pd.DataFrame) -> dict:
@@ -114,7 +263,6 @@ def compute_packet_loss(df: pd.DataFrame) -> dict:
         elif diff == 0:
             duplicates += 1
         else:
-            # Handle 16-bit counter rollover (65535 -> 0) vs mid-flight microcontroller reset
             if prev_p > 60000 and curr_p < 5000:
                 gap = (65536 - prev_p) + curr_p - 1
                 if gap > 0:
@@ -126,7 +274,6 @@ def compute_packet_loss(df: pd.DataFrame) -> dict:
                 resets += 1
 
     received_rows = len(pkts)
-    # Total packets transmitted during the logged window = received + skipped (excluding duplicates)
     unique_received = received_rows - duplicates
     total_transmitted = unique_received + skipped_packets
     loss_pct = (skipped_packets / total_transmitted * 100.0) if total_transmitted > 0 else 0.0
@@ -148,11 +295,19 @@ def compute_packet_loss(df: pd.DataFrame) -> dict:
     }
 
 
-def write_stats_log(df: pd.DataFrame, author_tag: str, out_dir: Path) -> None:
-    """Generate stats.log summarizing skip-based packet loss, IMU extrema (including |a|), and GPS sats."""
+def write_stats_log(df: pd.DataFrame, author_tag: str, drop_info: dict, out_dir: Path) -> None:
+    """
+    Generate stats.log summarizing:
+      - Drop time & max altitude
+      - Skip-based packet loss
+      - Post-drop max and average downward velocity
+      - Total distance moved and net displacement (GPS)
+      - IMU extrema (Gx, Gy, Gz, Ax, Ay, Az, |Acc|)
+      - GPS satellite count min/max
+    """
     lines = [
         f"Telemetry Summary Statistics — {author_tag}",
-        "=" * 60,
+        "=" * 64,
         f"Total logged rows : {len(df)}",
     ]
 
@@ -165,7 +320,55 @@ def write_stats_log(df: pd.DataFrame, author_tag: str, out_dir: Path) -> None:
             f"Elapsed time span : {t_min:.3f} s -> {t_max:.3f} s (duration: {duration:.3f} s, ~{avg_hz:.2f} Hz)"
         )
 
-    # 1. Packet Loss (skip-based)
+    # 1. Drop Event (Max Height Detection)
+    lines.extend(["", "--- Drop Event (Max Height Detection) ---"])
+    if drop_info.get("available"):
+        lines.append(f"Drop time           : {drop_info['drop_time_s']:.3f} s (Elapsed_s)")
+        if drop_info.get("pc_time"):
+            lines.append(f"Drop PC timestamp   : {drop_info['pc_time']}")
+        lines.append(
+            f"Max height achieved : {drop_info['max_alt_m']:.3f} m ({drop_info['alt_col']})"
+        )
+    else:
+        lines.append("Drop time           : N/A (altitude column unavailable)")
+
+    # 2. Downward Velocity (Post-Drop)
+    lines.extend(["", "--- Downward Velocity (Post-Drop, t > Drop Time) ---"])
+    vel_stats = compute_downward_velocity(df, drop_info)
+    if vel_stats.get("available"):
+        lines.extend([
+            f"Post-drop samples        : {vel_stats['post_drop_samples']}",
+            f"Max downward velocity    : {vel_stats['max_downward_mps']:.4f} m/s (min VSpeed_mps = {-vel_stats['max_downward_mps']:.4f} m/s)",
+            f"Avg downward velocity    : {vel_stats['avg_downward_mps']:.4f} m/s (mean of -VSpeed_mps after drop)",
+            f"Avg descending-only vel  : {vel_stats['avg_descending_only_mps']:.4f} m/s (samples where VSpeed_mps < 0)",
+        ])
+        if vel_stats["bulk_descent_mps"] is not None:
+            lines.append(
+                f"Bulk descent rate (dh/dt): {vel_stats['bulk_descent_mps']:.4f} m/s"
+            )
+    else:
+        lines.append("Downward velocity        : N/A (insufficient post-drop VSpeed_mps data)")
+
+    # 3. GPS Distance Moved & Net Displacement
+    lines.extend(["", "--- GPS Distance & Displacement ---"])
+    gps_motion = compute_gps_motion(df)
+    if gps_motion.get("available"):
+        lines.extend([
+            f"Valid GPS fixes          : {gps_motion['valid_fixes']}",
+            f"Total distance moved (2D): {gps_motion['total_horiz_m']:.2f} m (cumulative path length)",
+            f"Net displacement (2D)    : {gps_motion['net_horiz_m']:.2f} m (start-to-end straight line)",
+        ])
+        if gps_motion["total_3d_m"] is not None:
+            lines.extend([
+                f"Total distance moved (3D): {gps_motion['total_3d_m']:.2f} m (including {gps_motion['alt_col']})",
+                f"Net displacement (3D)    : {gps_motion['net_3d_m']:.2f} m (including {gps_motion['alt_col']})",
+            ])
+    else:
+        lines.append(
+            f"GPS distance/displacement: N/A (valid GPS fixes: {gps_motion.get('valid_fixes', 0)})"
+        )
+
+    # 4. Packet Loss (skip-based)
     lines.extend(["", "--- Packet Loss (Sequence Skip Count) ---"])
     pkt_stats = compute_packet_loss(df)
     if pkt_stats["available"]:
@@ -188,7 +391,7 @@ def write_stats_log(df: pd.DataFrame, author_tag: str, out_dir: Path) -> None:
     else:
         lines.append("Packet column unavailable or empty.")
 
-    # 2. IMU Extrema (Gyroscope, Accelerometer Axes & Acceleration Magnitude)
+    # 5. IMU Extrema (Gyroscope, Accelerometer Axes & Acceleration Magnitude)
     lines.extend(["", "--- IMU Extrema (Min / Max) ---"])
     imu_cols = [
         ("Gx_dps", "deg/s"),
@@ -206,7 +409,6 @@ def write_stats_log(df: pd.DataFrame, author_tag: str, out_dir: Path) -> None:
         else:
             lines.append(f"{col:<14}: N/A")
 
-    # Acceleration magnitude: report logged Atotal_g and computed sqrt(Ax^2 + Ay^2 + Az^2)
     if "Atotal_g" in df.columns and df["Atotal_g"].notna().any():
         lines.append(
             f"{'Atotal_g':<14}: min = {df['Atotal_g'].min():>10.4f} {'g':<6} | max = {df['Atotal_g'].max():>10.4f} g"
@@ -218,7 +420,7 @@ def write_stats_log(df: pd.DataFrame, author_tag: str, out_dir: Path) -> None:
                 f"{'|Acc|_calc':<14}: min = {acc_mag.min():>10.4f} {'g':<6} | max = {acc_mag.max():>10.4f} g"
             )
 
-    # 3. GPS Satellites
+    # 6. GPS Satellites
     lines.extend(["", "--- GPS Satellites ---"])
     if "Sats" in df.columns and df["Sats"].notna().any():
         s_min = int(df["Sats"].min())
@@ -231,19 +433,44 @@ def write_stats_log(df: pd.DataFrame, author_tag: str, out_dir: Path) -> None:
     stats_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def add_drop_marker(ax: plt.Axes, drop_info: dict, add_label: bool = True) -> None:
+    """Draw a vertical dashed marker at drop time on any time-series axes."""
+    if not drop_info.get("available"):
+        return
+    t_drop = drop_info["drop_time_s"]
+    label = f"Drop ({t_drop:.2f} s)" if add_label else None
+    ax.axvline(
+        t_drop,
+        color="#111111",
+        linestyle="--",
+        linewidth=1.4,
+        alpha=0.85,
+        zorder=5,
+        label=label,
+    )
+
+
 def plot_single_reading(
-    df: pd.DataFrame, col: str, color: str, author_tag: str, out_dir: Path
+    df: pd.DataFrame,
+    col: str,
+    color: str,
+    author_tag: str,
+    drop_info: dict,
+    out_dir: Path,
 ) -> None:
     sub = df[["Elapsed_s", col]].dropna()
     if not is_changing(sub[col]):
         return
 
     fig, ax = plt.subplots(figsize=(10, 4.5), dpi=150)
-    ax.plot(sub["Elapsed_s"], sub[col], linewidth=1.6, color=color)
+    ax.plot(sub["Elapsed_s"], sub[col], linewidth=1.6, color=color, label=col)
+    add_drop_marker(ax, drop_info, add_label=True)
+
     ax.set_title(f"{col} vs Time ({author_tag})", fontsize=12, fontweight="bold")
     ax.set_xlabel("Elapsed Time (s)", fontsize=10)
     ax.set_ylabel(col, fontsize=10)
     ax.grid(True, linestyle="--", alpha=0.5)
+    ax.legend(loc="best", fontsize=9)
     fig.tight_layout()
 
     fig.savefig(out_dir / f"{sanitize_filename(col)}.png")
@@ -255,6 +482,7 @@ def plot_three_axis_group(
     group_name: str,
     spec: dict,
     author_tag: str,
+    drop_info: dict,
     out_dir: Path,
 ) -> None:
     cols = [c for c in spec["cols"] if c in df.columns]
@@ -269,13 +497,15 @@ def plot_three_axis_group(
         axes = [axes]
 
     colors = spec["colors"]
-    for ax, col, label, color in zip(axes, cols, spec["labels"], colors):
+    for idx, (ax, col, label, color) in enumerate(zip(axes, cols, spec["labels"], colors)):
         sub = df[["Elapsed_s", col]].dropna()
-        ax.plot(sub["Elapsed_s"], sub[col], linewidth=1.5, color=color)
+        ax.plot(sub["Elapsed_s"], sub[col], linewidth=1.5, color=color, label=label)
+        add_drop_marker(ax, drop_info, add_label=(idx == 0))
         ax.set_ylabel(label, fontsize=10)
         ax.grid(True, linestyle="--", alpha=0.5)
 
     axes[0].set_title(f"{spec['title']} vs Time ({author_tag})", fontsize=12, fontweight="bold")
+    axes[0].legend(loc="best", fontsize=9)
     axes[-1].set_xlabel("Elapsed Time (s)", fontsize=10)
     fig.tight_layout()
 
@@ -283,10 +513,13 @@ def plot_three_axis_group(
     plt.close(fig)
 
 
-def plot_altitude_and_temp_comparison(df: pd.DataFrame, author_tag: str, out_dir: Path) -> None:
+def plot_altitude_and_temp_comparison(
+    df: pd.DataFrame, author_tag: str, drop_info: dict, out_dir: Path
+) -> None:
     """
     Compare the two relative altitudes (Rel_alt_m vs GPS_rel_alt_m)
-    and the two temperatures (BMP_temp_C vs Temperature_C) in one figure.
+    and the two temperatures (BMP_temp_C vs Temperature_C) in one figure,
+    with drop time marked on both panels.
     """
     alt_cols = [c for c in ("Rel_alt_m", "GPS_rel_alt_m") if c in df.columns]
     temp_cols = [c for c in ("BMP_temp_C", "Temperature_C") if c in df.columns]
@@ -305,6 +538,7 @@ def plot_altitude_and_temp_comparison(df: pd.DataFrame, author_tag: str, out_dir
         if col in df.columns:
             sub = df[["Elapsed_s", col]].dropna()
             ax_alt.plot(sub["Elapsed_s"], sub[col], label=label, color=color, linestyle=ls, linewidth=1.6)
+    add_drop_marker(ax_alt, drop_info, add_label=True)
     ax_alt.set_title(f"Altitude & Temperature Comparison ({author_tag})", fontsize=12, fontweight="bold")
     ax_alt.set_ylabel("Relative Altitude (m)", fontsize=10)
     ax_alt.grid(True, linestyle="--", alpha=0.5)
@@ -319,6 +553,7 @@ def plot_altitude_and_temp_comparison(df: pd.DataFrame, author_tag: str, out_dir
         if col in df.columns:
             sub = df[["Elapsed_s", col]].dropna()
             ax_temp.plot(sub["Elapsed_s"], sub[col], label=label, color=color, linestyle=ls, linewidth=1.6)
+    add_drop_marker(ax_temp, drop_info, add_label=True)
     ax_temp.set_ylabel("Temperature (°C)", fontsize=10)
     ax_temp.set_xlabel("Elapsed Time (s)", fontsize=10)
     ax_temp.grid(True, linestyle="--", alpha=0.5)
@@ -329,10 +564,104 @@ def plot_altitude_and_temp_comparison(df: pd.DataFrame, author_tag: str, out_dir
     plt.close(fig)
 
 
-def plot_cross_author_lat_temp(df: pd.DataFrame, out_dir: Path) -> None:
+def plot_gps_lat_vs_lon(
+    df: pd.DataFrame, author_tag: str, drop_info: dict, out_dir: Path
+) -> None:
+    """
+    Plot GPS Latitude vs Longitude colored by Elapsed_s using a colormap
+    to show time progression, with Start, End, and Drop Time annotated.
+    """
+    gps_df = get_valid_gps_df(df)
+    if len(gps_df) < 1:
+        return
+
+    fig, ax = plt.subplots(figsize=(8.5, 7.0), dpi=150)
+
+    # Faint path line connecting consecutive fixes
+    if len(gps_df) >= 2:
+        ax.plot(
+            gps_df["Lon"],
+            gps_df["Lat"],
+            color="#555555",
+            linewidth=1.0,
+            alpha=0.4,
+            zorder=2,
+        )
+
+    # Scatter colored by Elapsed_s
+    sc = ax.scatter(
+        gps_df["Lon"],
+        gps_df["Lat"],
+        c=gps_df["Elapsed_s"],
+        cmap="plasma",
+        s=42,
+        edgecolors="none",
+        zorder=3,
+    )
+    cbar = fig.colorbar(sc, ax=ax, pad=0.02)
+    cbar.set_label("Elapsed Time (s)", fontsize=10)
+
+    # Start & End markers
+    ax.scatter(
+        gps_df["Lon"].iloc[0],
+        gps_df["Lat"].iloc[0],
+        marker="o",
+        s=95,
+        facecolors="none",
+        edgecolors="#2ca02c",
+        linewidths=2.0,
+        zorder=5,
+        label=f"Start ({gps_df['Elapsed_s'].iloc[0]:.2f} s)",
+    )
+    ax.scatter(
+        gps_df["Lon"].iloc[-1],
+        gps_df["Lat"].iloc[-1],
+        marker="s",
+        s=85,
+        facecolors="none",
+        edgecolors="#d62728",
+        linewidths=2.0,
+        zorder=5,
+        label=f"End ({gps_df['Elapsed_s'].iloc[-1]:.2f} s)",
+    )
+
+    # Drop time marker on the GPS trajectory
+    if drop_info.get("available"):
+        t_drop = drop_info["drop_time_s"]
+        nearest_idx = (gps_df["Elapsed_s"] - t_drop).abs().idxmin()
+        drop_lon = gps_df.loc[nearest_idx, "Lon"]
+        drop_lat = gps_df.loc[nearest_idx, "Lat"]
+        ax.scatter(
+            drop_lon,
+            drop_lat,
+            marker="*",
+            s=220,
+            color="#00d4ff",
+            edgecolors="#111111",
+            linewidths=1.2,
+            zorder=6,
+            label=f"Drop ({t_drop:.2f} s)",
+        )
+
+    ax.set_title(f"GPS Trajectory: Latitude vs Longitude ({author_tag})", fontsize=12, fontweight="bold")
+    ax.set_xlabel("Longitude (deg)", fontsize=10)
+    ax.set_ylabel("Latitude (deg)", fontsize=10)
+    ax.ticklabel_format(useOffset=False, style="plain")
+    ax.set_aspect("equal", adjustable="datalim")
+    ax.grid(True, linestyle="--", alpha=0.5)
+    ax.legend(loc="best", fontsize=9)
+
+    fig.tight_layout()
+    fig.savefig(out_dir / "gps_lat_vs_lon.png")
+    plt.close(fig)
+
+
+def plot_cross_author_lat_temp(
+    df: pd.DataFrame, author_drops: dict, out_dir: Path
+) -> None:
     """
     If multiple authors exist in the log, generate a top-level comparison
-    of Latitude (Lat) and Temperatures across authors with distinct colors per curve.
+    of Latitude (Lat) and Temperatures across authors with drop times marked.
     """
     authors = sorted(df["Author"].unique())
     if len(authors) < 2:
@@ -349,6 +678,7 @@ def plot_cross_author_lat_temp(df: pd.DataFrame, out_dir: Path) -> None:
     for idx, author_id in enumerate(authors):
         tag = AUTHOR_LABELS.get(author_id, f"author_{author_id}")
         sub = df[df["Author"] == author_id]
+        color = lat_colors[idx % len(lat_colors)]
 
         if "Lat" in sub.columns:
             valid_lat = sub[["Elapsed_s", "Lat"]].dropna()
@@ -356,7 +686,7 @@ def plot_cross_author_lat_temp(df: pd.DataFrame, out_dir: Path) -> None:
                 valid_lat["Elapsed_s"],
                 valid_lat["Lat"],
                 label=f"{tag} Lat",
-                color=lat_colors[idx % len(lat_colors)],
+                color=color,
                 linewidth=1.6,
             )
 
@@ -381,6 +711,12 @@ def plot_cross_author_lat_temp(df: pd.DataFrame, out_dir: Path) -> None:
                 linestyle="--",
                 linewidth=1.5,
             )
+
+        d_info = author_drops.get(author_id, {})
+        if d_info.get("available"):
+            t_d = d_info["drop_time_s"]
+            ax_lat.axvline(t_d, color=color, linestyle=":", linewidth=1.5, label=f"{tag} Drop ({t_d:.2f} s)")
+            ax_temp.axvline(t_d, color=c1, linestyle=":", linewidth=1.5, label=f"{tag} Drop ({t_d:.2f} s)")
 
     ax_lat.set_title("Cross-Author Latitude & Temperature Comparison", fontsize=12, fontweight="bold")
     ax_lat.set_ylabel("Latitude (deg)", fontsize=10)
@@ -423,40 +759,49 @@ def process_log(csv_path: Path) -> None:
         col for spec in MULTI_AXIS_GROUPS.values() for col in spec["cols"]
     }
 
+    author_drops = {}
+
     for author_id, author_df in df.groupby("Author"):
         author_folder = AUTHOR_LABELS.get(author_id, f"author_{author_id}")
         author_out_dir = base_out_dir / author_folder
         author_out_dir.mkdir(parents=True, exist_ok=True)
 
-        # 1. Write stats.log (skip-based packet loss, gyro/accel + |acc| min & max, GPS sats min & max)
-        write_stats_log(author_df, author_folder, author_out_dir)
+        # Detect drop event (max height timestamp)
+        drop_info = detect_drop_event(author_df)
+        author_drops[author_id] = drop_info
+
+        # 1. Write stats.log
+        write_stats_log(author_df, author_folder, drop_info, author_out_dir)
 
         # 2. Plot 3-subplot figures for accelerometer and gyroscope
         for group_name, spec in MULTI_AXIS_GROUPS.items():
-            plot_three_axis_group(author_df, group_name, spec, author_folder, author_out_dir)
+            plot_three_axis_group(author_df, group_name, spec, author_folder, drop_info, author_out_dir)
 
-        # 3. Plot comparison graph (Rel_alt_m vs GPS_rel_alt_m and BMP_temp_C vs Temperature_C)
-        plot_altitude_and_temp_comparison(author_df, author_folder, author_out_dir)
+        # 3. Plot altitude & temperature comparison graph
+        plot_altitude_and_temp_comparison(author_df, author_folder, drop_info, author_out_dir)
 
-        # 4. Plot individual figures for all other changing numeric readings with distinct colors
+        # 4. Plot GPS Latitude vs Longitude colored by time progression
+        plot_gps_lat_vs_lon(author_df, author_folder, drop_info, author_out_dir)
+
+        # 5. Plot individual figures for all other changing numeric readings with distinct colors
         single_cols = [
             c for c in author_df.columns
             if c not in EXCLUDE_COLS and c not in grouped_cols
         ]
         for idx, col in enumerate(single_cols):
-            color = get_color_for_col(col, idx)
-            plot_single_reading(author_df, col, color, author_folder, author_out_dir)
+            color = get_color_for_col(idx)
+            plot_single_reading(author_df, col, color, author_folder, drop_info, author_out_dir)
 
         generated = sorted(p.name for p in author_out_dir.glob("*.png"))
         print(f"[{author_folder}] Saved stats.log and {len(generated)} plots -> {author_out_dir}")
 
     # Also generate cross-author comparison if both PocketQube and CanSat are present
-    plot_cross_author_lat_temp(df, base_out_dir)
+    plot_cross_author_lat_temp(df, author_drops, base_out_dir)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Generate per-author time-series plots and stats.log for CanSat telemetry."
+        description="Generate per-author time-series plots, GPS track, and stats.log for CanSat telemetry."
     )
     parser.add_argument("csv_file", type=Path, help="Path to the telemetry CSV log file")
     args = parser.parse_args()
