@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import matplotlib
-matplotlib.use("Agg")  # Non-interactive backend for fast batch rendering
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 
@@ -33,7 +33,7 @@ MULTI_AXIS_GROUPS = {
     },
 }
 
-# Distinct, high-contrast color palette so every single curve looks unique
+# ooo pretty!
 CURVE_COLORS = [
     "#e6194b",  # Crimson Red
     "#3cb44b",  # Emerald Green
@@ -293,6 +293,54 @@ def compute_packet_loss(df: pd.DataFrame) -> dict:
         "max_skip": max_skip,
         "skip_details": skip_details,
     }
+
+
+def estimate_missing_packets(df: pd.DataFrame) -> pd.DataFrame:
+    """Estimate each missing packet's time and linearly interpolate telemetry values."""
+    rows = df.dropna(subset=["Packet", "Elapsed_s"]).sort_values("Elapsed_s")
+    estimates = []
+    for (_, left), (_, right) in zip(rows.iloc[:-1].iterrows(), rows.iloc[1:].iterrows()):
+        p0, p1 = int(left["Packet"]), int(right["Packet"])
+        gap = p1 - p0 - 1
+        if gap <= 0 and p0 > 60000 and p1 < 5000:
+            gap = (65536 - p0) + p1 - 1
+        if gap <= 0:
+            continue
+        span = float(right["Elapsed_s"] - left["Elapsed_s"])
+        for n in range(1, gap + 1):
+            fraction = n / (gap + 1)
+            point = {"Packet": (p0 + n) % 65536, "Elapsed_s": left["Elapsed_s"] + fraction * span}
+            for col in ("Rel_alt_m", "GPS_rel_alt_m", "Lat", "Lon"):
+                if col in rows and pd.notna(left.get(col)) and pd.notna(right.get(col)):
+                    point[col] = left[col] + fraction * (right[col] - left[col])
+            estimates.append(point)
+    return pd.DataFrame(estimates)
+
+
+def plot_packet_loss(df: pd.DataFrame, missing: pd.DataFrame, author_tag: str, out_dir: Path) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    fig, (ax_alt, ax_loc) = plt.subplots(2, 1, figsize=(10, 8), dpi=150)
+    for col, label, color in (("Rel_alt_m", "Barometric relative altitude", "#4363d8"),
+                               ("GPS_rel_alt_m", "GPS relative altitude", "#f58231")):
+        if col in df:
+            s = df[["Elapsed_s", col]].dropna()
+            ax_alt.plot(s.Elapsed_s, s[col], label=label, color=color)
+            if col in missing and missing[col].notna().any():
+                ax_alt.scatter(missing.Elapsed_s, missing[col], color="red", s=25, label=f"Estimated lost packets: {label}", zorder=5)
+    ax_alt.set(title=f"Packet loss altitude ({author_tag})", ylabel="Altitude (m)")
+    ax_alt.grid(True, linestyle="--", alpha=.5)
+    if ax_alt.lines or len(ax_alt.collections): ax_alt.legend()
+    gps = get_valid_gps_df(df)
+    if len(gps): ax_loc.plot(gps.Lon, gps.Lat, color="#555555", alpha=.6, label="Received GNSS trajectory")
+    if {"Lat", "Lon"}.issubset(missing.columns):
+        m = missing.dropna(subset=["Lat", "Lon"])
+        if len(m): ax_loc.scatter(m.Lon, m.Lat, color="red", s=30, label="Estimated lost packet locations", zorder=5)
+    ax_loc.set(title="Packet loss location", xlabel="Longitude (deg)", ylabel="Latitude (deg)")
+    ax_loc.grid(True, linestyle="--", alpha=.5)
+    if ax_loc.lines or len(ax_loc.collections): ax_loc.legend()
+    fig.tight_layout()
+    fig.savefig(out_dir / "packet_loss_altitude_and_location.png")
+    plt.close(fig)
 
 
 def compute_descent_packet_gap(df: pd.DataFrame, drop_info: dict) -> dict:
@@ -621,6 +669,24 @@ def plot_altitude_and_temp_comparison(
     plt.close(fig)
 
 
+def plot_consistency_pair(df: pd.DataFrame, cols: tuple, labels: tuple, title: str, filename: str,
+                         author_tag: str, drop_info: dict, out_dir: Path) -> None:
+    present = [c for c in cols if c in df]
+    if len(present) < 2:
+        return
+    fig, ax = plt.subplots(figsize=(10, 4.5), dpi=150)
+    for col, label in zip(cols, labels):
+        s = df[["Elapsed_s", col]].dropna()
+        ax.plot(s.Elapsed_s, s[col], label=label)
+    add_drop_marker(ax, drop_info)
+    ax.set(title=f"{title} consistency ({author_tag})", xlabel="Elapsed Time (s)", ylabel=title)
+    ax.grid(True, linestyle="--", alpha=.5)
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(out_dir / filename)
+    plt.close(fig)
+
+
 def plot_gps_lat_vs_lon(
     df: pd.DataFrame, author_tag: str, drop_info: dict, out_dir: Path
 ) -> None:
@@ -822,6 +888,17 @@ def process_log(csv_path: Path) -> None:
         author_folder = AUTHOR_LABELS.get(author_id, f"author_{author_id}")
         author_out_dir = base_out_dir / author_folder
         author_out_dir.mkdir(parents=True, exist_ok=True)
+        imu_dir = author_out_dir / "IMU"
+        localization_dir = author_out_dir / "localization"
+        battery_dir = author_out_dir / "battery"
+        magnetometer_dir = author_out_dir / "magnetometer"
+        orientation_dir = author_out_dir / "orientation"
+        temp_dir = author_out_dir / "temp"
+        metadata_dir = author_out_dir / "metadata"
+        consistency_dir = author_out_dir / "consistency"
+        packet_loss_dir = author_out_dir / "packet_loss"
+        for folder in (imu_dir, localization_dir, battery_dir, metadata_dir, consistency_dir, packet_loss_dir, magnetometer_dir, orientation_dir, temp_dir):
+            folder.mkdir(parents=True, exist_ok=True)
 
         # Detect drop event (max height timestamp)
         drop_info = detect_drop_event(author_df)
@@ -832,13 +909,15 @@ def process_log(csv_path: Path) -> None:
 
         # 2. Plot 3-subplot figures for accelerometer and gyroscope
         for group_name, spec in MULTI_AXIS_GROUPS.items():
-            plot_three_axis_group(author_df, group_name, spec, author_folder, drop_info, author_out_dir)
+            plot_three_axis_group(author_df, group_name, spec, author_folder, drop_info, imu_dir)
 
         # 3. Plot altitude & temperature comparison graph
-        plot_altitude_and_temp_comparison(author_df, author_folder, drop_info, author_out_dir)
+        plot_consistency_pair(author_df, ("Rel_alt_m", "GPS_rel_alt_m"), ("Barometric", "GNSS"), "Altitude (m)", "altitude_consistency.png", author_folder, drop_info, consistency_dir)
+        plot_consistency_pair(author_df, ("BMP_temp_C", "Temperature_C"), ("BMP", "System"), "Temperature (°C)", "temperature_consistency.png", author_folder, drop_info, consistency_dir)
 
         # 4. Plot GPS Latitude vs Longitude colored by time progression
-        plot_gps_lat_vs_lon(author_df, author_folder, drop_info, author_out_dir)
+        plot_gps_lat_vs_lon(author_df, author_folder, drop_info, localization_dir)
+        plot_packet_loss(author_df, estimate_missing_packets(author_df), author_folder, packet_loss_dir)
 
         # 5. Plot individual figures for all other changing numeric readings with distinct colors
         single_cols = [
@@ -847,9 +926,25 @@ def process_log(csv_path: Path) -> None:
         ]
         for idx, col in enumerate(single_cols):
             color = get_color_for_col(idx)
-            plot_single_reading(author_df, col, color, author_folder, drop_info, author_out_dir)
+            if col in {"Packet", "Cmd_count"}:
+                target_dir = metadata_dir
+            elif col in {"Battery_V", "Current_mA"}:
+                target_dir = battery_dir
+            elif col in {"Mx_uT", "My_uT", "Mz_uT"}:
+                target_dir = magnetometer_dir
+            elif col in {"Pitch_deg", "Roll_deg", "Heading_deg"}:
+                target_dir = orientation_dir
+            elif col in {"BMP_temp_C", "Temperature_C"}:
+                target_dir = temp_dir
+            elif col in {"Atotal_g"}:
+                target_dir = imu_dir
+            elif col in {"Rel_alt_m", "GPS_rel_alt_m", "VSpeed_mps", "Pressure_hPa", "Lat", "Lon", "GPS_alt_m", "HDOP", "Sats"}:
+                target_dir = localization_dir
+            else:
+                target_dir = author_out_dir
+            plot_single_reading(author_df, col, color, author_folder, drop_info, target_dir)
 
-        generated = sorted(p.name for p in author_out_dir.glob("*.png"))
+        generated = list(author_out_dir.rglob("*.png"))
         print(f"[{author_folder}] Saved stats.log and {len(generated)} plots -> {author_out_dir}")
 
     # Also generate cross-author comparison if both PocketQube and CanSat are present
