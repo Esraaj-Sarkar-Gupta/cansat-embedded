@@ -295,6 +295,48 @@ def compute_packet_loss(df: pd.DataFrame) -> dict:
     }
 
 
+def compute_descent_packet_gap(df: pd.DataFrame, drop_info: dict) -> dict:
+    """
+    Compute the longest inter-packet time interval (Elapsed_s delta) during descent
+    (from drop_time_s onward).
+    """
+    if not drop_info.get("available") or "Elapsed_s" not in df.columns:
+        return {"available": False}
+
+    t_drop = drop_info["drop_time_s"]
+    descent = df[df["Elapsed_s"] >= t_drop].dropna(subset=["Elapsed_s"]).copy()
+    if len(descent) < 2:
+        return {"available": False}
+
+    times = descent["Elapsed_s"].to_numpy(dtype=float)
+    deltas = np.diff(times)
+    max_idx = int(np.argmax(deltas))
+
+    max_gap_s = float(deltas[max_idx])
+    mean_gap_s = float(np.mean(deltas))
+    t_start = float(times[max_idx])
+    t_end = float(times[max_idx + 1])
+
+    pkt_start = None
+    pkt_end = None
+    if "Packet" in descent.columns:
+        p1 = descent["Packet"].iloc[max_idx]
+        p2 = descent["Packet"].iloc[max_idx + 1]
+        if pd.notna(p1) and pd.notna(p2):
+            pkt_start = int(p1)
+            pkt_end = int(p2)
+
+    return {
+        "available": True,
+        "descent_packets": len(descent),
+        "max_gap_s": max_gap_s,
+        "mean_gap_s": mean_gap_s,
+        "t_start_s": t_start,
+        "t_end_s": t_end,
+        "pkt_start": pkt_start,
+        "pkt_end": pkt_end,
+    }
+
 def write_stats_log(df: pd.DataFrame, author_tag: str, drop_info: dict, out_dir: Path) -> None:
     """
     Generate stats.log summarizing:
@@ -390,6 +432,21 @@ def write_stats_log(df: pd.DataFrame, author_tag: str, drop_info: dict, out_dir:
             lines.append(f"Skip breakdown      : {preview}")
     else:
         lines.append("Packet column unavailable or empty.")
+
+    # 4b. Longest Time Between Packets During Descent
+    lines.extend(["", "--- Descent Inter-Packet Gap (t >= Drop Time) ---"])
+    gap_stats = compute_descent_packet_gap(df, drop_info)
+    if gap_stats.get("available"):
+        pkt_span = ""
+        if gap_stats["pkt_start"] is not None and gap_stats["pkt_end"] is not None:
+            pkt_span = f", Packet #{gap_stats['pkt_start']} -> #{gap_stats['pkt_end']}"
+        lines.extend([
+            f"Descent packets analyzed : {gap_stats['descent_packets']}",
+            f"Longest gap b/w packets  : {gap_stats['max_gap_s']:.3f} s ({gap_stats['t_start_s']:.3f} s -> {gap_stats['t_end_s']:.3f} s{pkt_span})",
+            f"Mean gap b/w packets     : {gap_stats['mean_gap_s']:.3f} s",
+        ])
+    else:
+        lines.append("Descent inter-packet gap : N/A (insufficient post-drop packets)")
 
     # 5. IMU Extrema (Gyroscope, Accelerometer Axes & Acceleration Magnitude)
     lines.extend(["", "--- IMU Extrema (Min / Max) ---"])
