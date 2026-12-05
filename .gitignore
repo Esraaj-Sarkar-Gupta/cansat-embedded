@@ -17,3 +17,8 @@ venv/
 # OS files
 .DS_Store
 Thumbs.db
+
+# Log files
+.csv
+.png
+.log
