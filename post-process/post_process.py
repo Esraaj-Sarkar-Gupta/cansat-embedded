@@ -180,6 +180,21 @@ def detect_drop_event(df: pd.DataFrame) -> dict:
     }
 
 
+DROP_WINDOW_T0_S = 5.0
+
+
+def detect_drop_window(df: pd.DataFrame, drop_info: dict, t0_s: float = DROP_WINDOW_T0_S) -> dict:
+    if not drop_info.get("available"):
+        return {"available": False}
+    after = df[(df.Elapsed_s > drop_info["drop_time_s"]) & df["Atotal_g"].notna()] if "Atotal_g" in df else df.iloc[0:0]
+    if after.empty:
+        return {"available": False}
+    deployment = after.loc[after["Atotal_g"].idxmax(), "Elapsed_s"]
+    return {"available": True, "t0_s": t0_s, "drop_time_s": drop_info["drop_time_s"],
+            "deployment_time_s": float(deployment), "start_s": float(drop_info["drop_time_s"] - t0_s),
+            "end_s": float(deployment + 2 * t0_s)}
+
+
 def compute_downward_velocity(df: pd.DataFrame, drop_info: dict) -> dict:
     """
     Compute max and average downward velocity after drop time.
@@ -317,7 +332,8 @@ def estimate_missing_packets(df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(estimates)
 
 
-def plot_packet_loss(df: pd.DataFrame, missing: pd.DataFrame, author_tag: str, out_dir: Path) -> None:
+def plot_packet_loss(df: pd.DataFrame, missing: pd.DataFrame, author_tag: str, out_dir: Path,
+                    drop_time_s: float | None = None, deployment_time_s: float | None = None) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     fig, (ax_alt, ax_loc) = plt.subplots(2, 1, figsize=(10, 8), dpi=150)
     for col, label, color in (("Rel_alt_m", "Barometric relative altitude", "#4363d8"),
@@ -327,6 +343,12 @@ def plot_packet_loss(df: pd.DataFrame, missing: pd.DataFrame, author_tag: str, o
             ax_alt.plot(s.Elapsed_s, s[col], label=label, color=color)
             if col in missing and missing[col].notna().any():
                 ax_alt.scatter(missing.Elapsed_s, missing[col], color="red", s=25, label=f"Estimated lost packets: {label}", zorder=5)
+            if drop_time_s is not None:
+                marker_y = np.interp(drop_time_s, s.Elapsed_s, s[col])
+                ax_alt.scatter(drop_time_s, marker_y, marker="*", color="cyan", edgecolors="black", s=150, label="Max height (drop)", zorder=8)
+            if deployment_time_s is not None:
+                marker_y = np.interp(deployment_time_s, s.Elapsed_s, s[col])
+                ax_alt.scatter(deployment_time_s, marker_y, marker="D", color="magenta", edgecolors="black", s=70, label="Estimated parachute release", zorder=8)
     ax_alt.set(title=f"Packet loss altitude ({author_tag})", ylabel="Altitude (m)")
     ax_alt.grid(True, linestyle="--", alpha=.5)
     if ax_alt.lines or len(ax_alt.collections): ax_alt.legend()
@@ -335,12 +357,77 @@ def plot_packet_loss(df: pd.DataFrame, missing: pd.DataFrame, author_tag: str, o
     if {"Lat", "Lon"}.issubset(missing.columns):
         m = missing.dropna(subset=["Lat", "Lon"])
         if len(m): ax_loc.scatter(m.Lon, m.Lat, color="red", s=30, label="Estimated lost packet locations", zorder=5)
+    if len(gps) and drop_time_s is not None:
+        ax_loc.scatter(np.interp(drop_time_s, gps.Elapsed_s, gps.Lon), np.interp(drop_time_s, gps.Elapsed_s, gps.Lat), marker="*", color="cyan", edgecolors="black", s=150, label="Max height (drop)", zorder=8)
+    if len(gps) and deployment_time_s is not None:
+        ax_loc.scatter(np.interp(deployment_time_s, gps.Elapsed_s, gps.Lon), np.interp(deployment_time_s, gps.Elapsed_s, gps.Lat), marker="D", color="magenta", edgecolors="black", s=70, label="Estimated parachute release", zorder=8)
     ax_loc.set(title="Packet loss location", xlabel="Longitude (deg)", ylabel="Latitude (deg)")
     ax_loc.grid(True, linestyle="--", alpha=.5)
     if ax_loc.lines or len(ax_loc.collections): ax_loc.legend()
     fig.tight_layout()
     fig.savefig(out_dir / "packet_loss_altitude_and_location.png")
     plt.close(fig)
+
+
+def plot_drop_window(df: pd.DataFrame, missing: pd.DataFrame, author_tag: str, window: dict, out_dir: Path) -> None:
+    if not window.get("available"):
+        return
+    out_dir.mkdir(parents=True, exist_ok=True)
+    losses = missing[missing.Elapsed_s.between(window["start_s"], window["end_s"])] if not missing.empty else missing
+    (out_dir / "interval.log").write_text(
+        f"start_s={window['start_s']:.3f}\ndrop_s={window['drop_time_s']:.3f}\n"
+        f"deployment_s={window['deployment_time_s']:.3f}\nend_s={window['end_s']:.3f}\n"
+        f"parachute_deployment_delay_s={window['deployment_time_s'] - window['drop_time_s']:.3f}\n"
+        f"packets_lost={len(losses)}\n")
+    part = df[df.Elapsed_s.between(window["start_s"], window["end_s"])]
+    specs = [("IMU", [c for c in ("Ax_g", "Ay_g", "Az_g", "Atotal_g", "Gx_dps", "Gy_dps", "Gz_dps", "Mx_uT", "My_uT", "Mz_uT") if c in df]),
+             ("orientation", [c for c in ("Pitch_deg", "Roll_deg", "Heading_deg") if c in df]),
+             ("GNSS", [c for c in ("Sats", "GPS_alt_m", "GPS_rel_alt_m", "Rel_alt_m") if c in df]),
+             ("vertical_speed", [c for c in ("VSpeed_mps", "Vertical_velocity_mps") if c in df])]
+    for folder_name, cols in specs:
+        if not cols: continue
+        folder = out_dir / folder_name
+        folder.mkdir(exist_ok=True)
+        grouped = {
+            "accelerometer": [c for c in ("Ax_g", "Ay_g", "Az_g") if c in cols],
+            "gyroscope": [c for c in ("Gx_dps", "Gy_dps", "Gz_dps") if c in cols],
+            "magnetometer": [c for c in ("Mx_uT", "My_uT", "Mz_uT") if c in cols],
+        } if folder_name == "IMU" else {}
+        grouped_cols = set()
+        for group_name, group_cols in grouped.items():
+            if not group_cols: continue
+            grouped_cols.update(group_cols)
+            fig, axes = plt.subplots(len(group_cols), 1, figsize=(10, 3 * len(group_cols)), dpi=150, sharex=True)
+            if len(group_cols) == 1: axes = [axes]
+            for ax, col in zip(axes, group_cols):
+                s = part[["Elapsed_s", col]].dropna()
+                ax.plot(s.Elapsed_s, s[col], label=col)
+                if not s.empty:
+                    maximum, minimum = s[col].max(), s[col].min()
+                    ax.axhline(maximum, color="red", linestyle="--", label=f"Max: {maximum:.4g}")
+                    ax.axhline(minimum, color="blue", linestyle=":", label=f"Min: {minimum:.4g}")
+                ax.axvline(window["drop_time_s"], color="black", linestyle="--", label="Drop")
+                ax.axvline(window["deployment_time_s"], color="purple", linestyle=":", label="Parachute deployment")
+                ax.set_ylabel(col); ax.grid(True, linestyle="--", alpha=.5); ax.legend()
+            axes[0].set_title(f"{group_name.title()} drop window ({author_tag})")
+            axes[-1].set_xlabel("Elapsed Time (s)")
+            fig.tight_layout(); fig.savefig(folder / f"{group_name}.png"); plt.close(fig)
+        for col in cols:
+            if col in grouped_cols: continue
+            fig, ax = plt.subplots(figsize=(10, 4.5), dpi=150)
+            s = part[["Elapsed_s", col]].dropna()
+            ax.plot(s.Elapsed_s, s[col], label=col)
+            if col == "Atotal_g" and not s.empty:
+                maximum, minimum = s[col].max(), s[col].min()
+                ax.axhline(maximum, color="red", linestyle="--", label=f"Max: {maximum:.4g} g")
+                ax.axhline(minimum, color="blue", linestyle=":", label=f"Min: {minimum:.4g} g")
+            if folder_name == "vertical_speed": ax.axhline(0, color="black", linestyle="--", label="0 m/s")
+            ax.axvline(window["drop_time_s"], color="black", linestyle="--", label="Drop")
+            ax.axvline(window["deployment_time_s"], color="purple", linestyle=":", label="Parachute deployment")
+            ax.set(title=f"{col} drop window ({author_tag})", xlabel="Elapsed Time (s)", ylabel=col)
+            ax.grid(True, linestyle="--", alpha=.5); ax.legend(); fig.tight_layout()
+            fig.savefig(folder / f"{sanitize_filename(col)}.png"); plt.close(fig)
+    plot_packet_loss(part, losses, author_tag, out_dir / "packet_loss", window["drop_time_s"], window["deployment_time_s"])
 
 
 def compute_descent_packet_gap(df: pd.DataFrame, drop_info: dict) -> dict:
@@ -569,6 +656,8 @@ def plot_single_reading(
 
     fig, ax = plt.subplots(figsize=(10, 4.5), dpi=150)
     ax.plot(sub["Elapsed_s"], sub[col], linewidth=1.6, color=color, label=col)
+    if col in {"VSpeed_mps", "Vertical_velocity_mps"}:
+        ax.axhline(0, color="black", linestyle="--", linewidth=1, label="0 m/s")
     add_drop_marker(ax, drop_info, add_label=True)
 
     ax.set_title(f"{col} vs Time ({author_tag})", fontsize=12, fontweight="bold")
@@ -902,6 +991,7 @@ def process_log(csv_path: Path) -> None:
 
         # Detect drop event (max height timestamp)
         drop_info = detect_drop_event(author_df)
+        drop_window = detect_drop_window(author_df, drop_info)
         author_drops[author_id] = drop_info
 
         # 1. Write stats.log
@@ -917,7 +1007,10 @@ def process_log(csv_path: Path) -> None:
 
         # 4. Plot GPS Latitude vs Longitude colored by time progression
         plot_gps_lat_vs_lon(author_df, author_folder, drop_info, localization_dir)
-        plot_packet_loss(author_df, estimate_missing_packets(author_df), author_folder, packet_loss_dir)
+        missing_packets = estimate_missing_packets(author_df)
+        plot_packet_loss(author_df, missing_packets, author_folder, packet_loss_dir,
+                         drop_info.get("drop_time_s") if drop_info.get("available") else None)
+        plot_drop_window(author_df, missing_packets, author_folder, drop_window, author_out_dir / "drop_window")
 
         # 5. Plot individual figures for all other changing numeric readings with distinct colors
         single_cols = [
