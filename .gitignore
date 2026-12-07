@@ -22,3 +22,12 @@ Thumbs.db
 .csv
 .png
 .log
+
+# Report tex file peripherals
+*.fdb_latexmk
+*.xdv
+*.synctex.gz
+*.log
+*.out
+*.fls
+*.aux

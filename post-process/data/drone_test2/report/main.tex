@@ -1,0 +1,275 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=0.78in]{geometry}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{subcaption}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{microtype}
+\usepackage[hidelinks]{hyperref}
+\usepackage{placeins}
+
+\setlength{\parskip}{0.45em}
+\setlength{\parindent}{0pt}
+\captionsetup{font=small,labelfont=bf}
+\captionsetup[subfigure]{font=footnotesize,labelfont=bf,justification=centering}
+
+\newcommand{\BigPlot}[3]{%
+  \begin{figure}[H]
+    \centering
+    \includegraphics[width=#1\linewidth]{#2}
+    \caption{#3}
+  \end{figure}%
+}
+\newcommand{\SmallPlot}[2]{%
+  \begin{subfigure}[t]{0.315\textwidth}
+    \centering
+    \includegraphics[width=\linewidth]{#1}
+    \caption{#2}
+  \end{subfigure}%
+}
+
+\title{Drone Test 2: Telemetry and Drop Window Analysis}
+\author{CanSat Embedded Systems Team}
+\date{5 December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This report summarizes 605 telemetry rows logged over 171.602 seconds during drone test 2. It presents the full-run inertial measurement unit (IMU), altitude, vertical speed, GNSS, trajectory, and packet sequence data, then examines the 17.832-second interval around the detected drop and estimated parachute deployment. Numeric summaries are taken from the accompanying \texttt{stats.log}; the drop interval is taken from \texttt{drop\_window/interval.log}.
+\end{abstract}
+
+\section{Global Data}
+
+The log covers elapsed time 0.001--171.603 seconds at an average sample rate of about 3.52 Hz. The primary figures in this section show the complete run. Additional channels and diagnostic plots are collected in the small-figure appendix at the end.
+
+\subsection{IMU curves and extrema}
+
+The accelerometer axes, acceleration magnitude, and gyroscope axes are shown below. Full-run minima and maxima from \texttt{stats.log} are listed in Table~\ref{tab:imu-global}. The calculated acceleration magnitude is included as a check against the logged \texttt{Atotal\_g} channel; small differences are expected from rounding and processing.
+
+\BigPlot{0.92}{../telemetry_20261205_163836/author_1_PocketQube/IMU/accelerometer.png}{Three accelerometer axes over the full flight.}
+\BigPlot{0.92}{../telemetry_20261205_163836/author_1_PocketQube/IMU/Atotal_g.png}{Logged total acceleration magnitude over the full flight.}
+\BigPlot{0.92}{../telemetry_20261205_163836/author_1_PocketQube/IMU/gyroscope.png}{Three gyroscope axes over the full flight.}
+
+\begin{table}[H]
+\centering
+\caption{Full-run IMU extrema from \texttt{stats.log}.}
+\label{tab:imu-global}
+\begin{tabular}{lrr}
+\toprule
+Channel & Minimum & Maximum \\
+\midrule
+$A_x$ (g) & $-1.6810$ & $0.3240$ \\
+$A_y$ (g) & $-0.8310$ & $0.6470$ \\
+$A_z$ (g) & $-0.8170$ & $1.6610$ \\
+Total acceleration (g) & $0.2710$ & $1.7780$ \\
+Calculated $|\mathbf{A}|$ (g) & $0.2707$ & $1.7773$ \\
+$G_x$ (deg/s) & $-451.6800$ & $635.8900$ \\
+$G_y$ (deg/s) & $-116.5500$ & $621.0900$ \\
+$G_z$ (deg/s) & $-340.1800$ & $122.5700$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Vertical speed}
+
+The vertical-speed channel is positive during ascent and negative during descent. After the detected altitude peak, the log contains 114 samples: maximum downward speed was 8.2600 m/s, mean downward speed was 2.0019 m/s, and mean over descending-only samples was 2.1781 m/s. The bulk descent rate calculated from the height change was 1.5294 m/s. These summaries use the sign convention described in \texttt{stats.log} and need not match a point-by-point derivative of the plotted altitude curve.
+
+\BigPlot{0.92}{../telemetry_20261205_163836/author_1_PocketQube/localization/VSpeed_mps.png}{Vertical speed for the full run.}
+
+\subsection{Barometric relative height}
+
+The barometric relative-altitude channel reaches 61.880 m at 130.332 s. The analysis script defines this maximum-height timestamp as the drop time and apex reference. The barometer later reports values slightly below zero, which is consistent with sensor drift or a change in pressure relative to the starting reference; the trace is kept as recorded.
+
+\BigPlot{0.92}{../telemetry_20261205_163836/author_1_PocketQube/localization/Rel_alt_m.png}{Barometric relative altitude over the full run.}
+
+\subsection{Barometer and GNSS altitude comparison}
+
+The comparison plot overlays barometric relative altitude and the GNSS altitude field. Their trends can be compared after GNSS fixes become available, but the vertical baselines are not aligned: the GNSS trace steps to roughly 285 m when fixes begin while the barometric trace remains referenced near zero. The early GNSS step and the difference in reference levels mean the curves should not be read as an absolute-height agreement test.
+
+\BigPlot{0.92}{../telemetry_20261205_163836/author_1_PocketQube/consistency/altitude_consistency.png}{Barometric relative altitude and GNSS altitude as logged, including the GNSS acquisition step and the detected altitude peak.}
+
+\subsection{GNSS trajectory}
+
+There are 537 valid GNSS fixes. The recorded path length is 124.27 m in the horizontal plane, while the start-to-end horizontal displacement is 36.84 m. Including the selected altitude channel, the calculated three-dimensional path length is 211.47 m and the net displacement is 36.85 m. Path length accumulates movement between fixes; net displacement measures only the endpoints.
+
+\BigPlot{0.80}{../telemetry_20261205_163836/author_1_PocketQube/localization/gps_lat_vs_lon.png}{GNSS latitude-versus-longitude trajectory for the full run.}
+
+\subsection{GNSS satellite count}
+
+The full-run satellite count ranges from 0 to 12. A short zero-satellite sample occurs immediately after the acceleration peak associated with the estimated deployment marker. The drop-window plot in Section~\ref{sec:drop-window} shows the timing at higher resolution.
+
+\BigPlot{0.92}{../telemetry_20261205_163836/author_1_PocketQube/localization/Sats.png}{GNSS satellites reported over the full run.}
+
+\subsection{Packet loss and ground-station link observations}
+
+Packet sequence numbers show 44 skipped packets out of an expected span of 649, or 6.78\%. There were 18 skip events, with the largest single skip containing 10 packets. During descent, the longest inter-packet gap was 2.870 seconds, from 151.429 to 154.299 seconds (packet 910 to packet 921); the mean descent inter-packet gap was 0.362 seconds.
+
+The packet-loss plot marks estimated missing-packet locations by interpolation between received fixes. The observed loss locations cluster along a particular part of the trajectory, which is consistent with the test observation that the vehicle was far from the direction in which the ground-station antenna was pointed. The telemetry log does not contain antenna pointing or received-signal-strength measurements, so the map supports this as an operational explanation but does not prove the radio link cause.
+
+\BigPlot{0.92}{../telemetry_20261205_163836/author_1_PocketQube/packet_loss/packet_loss_altitude_and_location.png}{Sequence-loss estimates shown against altitude and the GNSS path. Red markers are interpolated estimates for missing packets.}
+
+\begin{table}[H]
+\centering
+\caption{Packet sequence summary from \texttt{stats.log}.}
+\label{tab:packet-loss}
+\begin{tabularx}{\textwidth}{lX}
+\toprule
+Statistic & Value \\
+\midrule
+First / last received sequence & 339 / 987 \\
+Unique received / expected & 605 / 649 \\
+Duplicates / sequence resets & 0 / 0 \\
+Skipped packets / loss fraction & 44 / 6.78\% \\
+Skip events / largest event & 18 / 10 packets \\
+Longest descent inter-packet gap & 2.870 s (151.429--154.299 s; packet 910--921) \\
+Mean descent inter-packet gap (115 descent packets) & 0.362 s \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Drop Window}
+\label{sec:drop-window}
+
+\subsection{How the interval is identified}
+
+The analysis identifies the drop time at the maximum barometric relative altitude, 130.332 s and 61.880 m (PC timestamp 2026-12-05 16:40:46.709). It then searches later samples for the largest logged total-acceleration magnitude and marks that timestamp as the estimated parachute deployment response. This peak occurs at 133.164 s (1.778 g), 2.832 seconds after the altitude maximum. The plotted marker is an estimate based on telemetry; the log has no independent deployment sensor.
+
+For context around both events, the processing script selects a window beginning 5 seconds before the altitude maximum and ending 10 seconds after the estimated deployment response. The resulting interval is 125.332--143.164 s, a duration of 17.832 seconds. It contains 66 received samples (the first and last samples are at 125.569 and 142.905 s). The height curve crests and begins descending before the acceleration peak used as the deployment marker.
+
+\subsection{Drop-window IMU response}
+
+The accelerometer magnitude falls to 0.271 g and reaches 1.778 g in the interval. The full set of accelerometer and gyroscope extrema within the window is reported in Table~\ref{tab:imu-window}. The sharp variations in the gyro channels are visible in the plot; their cause is not established by this single data set.
+
+\BigPlot{0.94}{../telemetry_20261205_163836/author_1_PocketQube/drop_window/IMU/accelerometer.png}{Drop-window accelerometer axes, with the altitude maximum and estimated deployment markers.}
+\BigPlot{0.94}{../telemetry_20261205_163836/author_1_PocketQube/drop_window/IMU/Atotal_g.png}{Total acceleration magnitude during the drop window; the deployment marker is placed at its post-apex maximum.}
+\BigPlot{0.94}{../telemetry_20261205_163836/author_1_PocketQube/drop_window/IMU/gyroscope.png}{Drop-window gyroscope axes.}
+
+\begin{table}[H]
+\centering
+\caption{IMU extrema within 125.332--143.164 s, calculated from the 66 received samples in the interval.}
+\label{tab:imu-window}
+\begin{tabular}{lrr}
+\toprule
+Channel & Minimum & Maximum \\
+\midrule
+$A_x$ (g) & $-0.7400$ & $0.3240$ \\
+$A_y$ (g) & $-0.1960$ & $0.6470$ \\
+$A_z$ (g) & $-0.8170$ & $1.6610$ \\
+Total acceleration (g) & $0.2710$ & $1.7780$ \\
+$G_x$ (deg/s) & $-451.6800$ & $354.7400$ \\
+$G_y$ (deg/s) & $-107.5700$ & $621.0900$ \\
+$G_z$ (deg/s) & $-340.1800$ & $116.9500$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Drop-window height and vertical speed}
+
+Within the selected interval, barometric relative height ranges from 14.99 to 61.88 m. The vertical-speed channel ranges from $-8.26$ to $2.05$ m/s, with a window mean of $-2.09$ m/s under the recorded sign convention. One packet is missing in this interval: packet 868 between packets 867 and 869, with a 0.524-second gap between received samples.
+
+\BigPlot{0.92}{../telemetry_20261205_163836/author_1_PocketQube/drop_window/GNSS/Rel_alt_m.png}{Barometric relative height over the drop window.}
+\BigPlot{0.92}{../telemetry_20261205_163836/author_1_PocketQube/drop_window/vertical_speed/VSpeed_mps.png}{Vertical speed over the drop window.}
+
+\subsection{GNSS response around estimated deployment}
+
+The satellite count is 12 immediately before the estimated deployment marker, drops to 0 for the next recorded sample at 133.423 s, and returns to 12 at 133.745 s. This is a one-sample dip followed by recovery, temporally close to the 1.778 g acceleration peak. A similar post-deployment satellite-count dip was also observed in a previous test, as reported by the team. These plots establish timing, not causation; additional tests and receiver status data are needed to tell whether acceleration, antenna motion, obstruction, or another factor caused the brief loss of fixes.
+
+\BigPlot{0.92}{../telemetry_20261205_163836/author_1_PocketQube/drop_window/GNSS/Sats.png}{GNSS satellite count during the drop window. The zero count appears in one sample immediately after the estimated deployment marker.}
+
+\subsection{Drop-window packet loss}
+
+The local packet-loss plot shows the altitude and trajectory context for the one sequence gap in this interval. Its interpolated marker is an estimate of where the missing telemetry would fall between received packets.
+
+\BigPlot{0.92}{../telemetry_20261205_163836/author_1_PocketQube/drop_window/packet_loss/packet_loss_altitude_and_location.png}{Packet-loss context in the drop window.}
+
+\begin{table}[H]
+\centering
+\caption{Drop-window event summary.}
+\label{tab:window-summary}
+\begin{tabularx}{\textwidth}{lX}
+\toprule
+Statistic & Value \\
+\midrule
+Window & 125.332--143.164 s (17.832 s) \\
+Received samples & 66 (first 125.569 s; last 142.905 s) \\
+Altitude maximum / detected drop time & 61.880 m / 130.332 s \\
+Estimated deployment response & 133.164 s; 2.832 s after altitude maximum \\
+Acceleration magnitude in window & 0.271--1.778 g \\
+Barometric height in window & 14.99--61.88 m \\
+Vertical speed in window & $-8.26$--$2.05$ m/s; mean $-2.09$ m/s \\
+GNSS satellites in window & 0--12; one-sample zero at 133.423 s \\
+Skipped packets in window & 1 (packet 868) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Recommendations and Follow-up}
+
+\begin{itemize}
+  \item \textbf{Ground-station antenna pointing:} Review the ground antenna direction and coverage over the mapped loss region. For another flight, record antenna azimuth/elevation and radio signal-strength or link-quality data so link losses can be checked against pointing and distance.
+  \item \textbf{Gyroscope noise:} Inspect the raw gyro signal and sensor mounting before filtering. If filtering is needed, compare a documented low-pass filter with the raw curve and check the resulting delay and peak attenuation before using it for event timing.
+  \item \textbf{Magnetometer calibration:} Collect readings over varied orientations, away from magnetic interference, and apply hard-iron offset and soft-iron scale/axis calibration. Recheck the resulting field magnitude and heading consistency.
+  \item \textbf{GNSS under deployment loads:} Repeat the event with receiver status, antenna condition, and link data logged at a higher rate. The one-sample zero count here and the prior-test observation show a pattern worth checking, but are not enough to assign a cause.
+  \item \textbf{IMU-based event detection:} Collect and label many more drop tests across different payload orientations and deployment conditions. A simple starting model is a random-forest classifier over short sliding windows of accelerometer features such as axis means, RMS, standard deviation, peak magnitude, and jerk. It could classify pre-drop, falling, deployment response, and descent directly from accelerometer data. Train and evaluate with whole test flights held out from training; the present single run is too small to support a reliable data-driven detector.
+\end{itemize}
+
+\clearpage
+\section{Additional Telemetry Figures}
+
+The figures below include the remaining supplied channels and diagnostic plots at thumbnail size. Their full-resolution PNGs remain in the telemetry output directory.
+
+\subsection{Magnetometer, orientation, and temperature}
+
+\begin{figure}[H]\centering
+\SmallPlot{../telemetry_20261205_163836/author_1_PocketQube/magnetometer/Mx_uT.png}{$M_x$ (global)}\hfill
+\SmallPlot{../telemetry_20261205_163836/author_1_PocketQube/magnetometer/My_uT.png}{$M_y$ (global)}\hfill
+\SmallPlot{../telemetry_20261205_163836/author_1_PocketQube/magnetometer/Mz_uT.png}{$M_z$ (global)}
+\caption{Global magnetometer components.}\end{figure}
+
+\begin{figure}[H]\centering
+\SmallPlot{../telemetry_20261205_163836/author_1_PocketQube/orientation/Roll_deg.png}{Roll}\hfill
+\SmallPlot{../telemetry_20261205_163836/author_1_PocketQube/orientation/Pitch_deg.png}{Pitch}\hfill
+\SmallPlot{../telemetry_20261205_163836/author_1_PocketQube/orientation/Heading_deg.png}{Heading}
+\caption{Global orientation estimates.}\end{figure}
+
+\begin{figure}[H]\centering
+\SmallPlot{../telemetry_20261205_163836/author_1_PocketQube/temp/BMP_temp_C.png}{Barometer temperature}\hfill
+\SmallPlot{../telemetry_20261205_163836/author_1_PocketQube/temp/Temperature_C.png}{System temperature}\hfill
+\SmallPlot{../telemetry_20261205_163836/author_1_PocketQube/consistency/temperature_consistency.png}{Temperature consistency}
+\caption{Global temperature channels and their comparison.}\end{figure}
+
+\subsection{Additional localization channels}
+
+\begin{figure}[H]\centering
+\SmallPlot{../telemetry_20261205_163836/author_1_PocketQube/localization/GPS_alt_m.png}{GNSS altitude}\hfill
+\SmallPlot{../telemetry_20261205_163836/author_1_PocketQube/localization/GPS_rel_alt_m.png}{GNSS relative altitude field}\hfill
+\SmallPlot{../telemetry_20261205_163836/author_1_PocketQube/localization/Lat.png}{Latitude}
+\caption{Additional GNSS altitude and latitude traces.}\end{figure}
+
+\begin{figure}[H]\centering
+\SmallPlot{../telemetry_20261205_163836/author_1_PocketQube/localization/Lon.png}{Longitude}\hfill
+\SmallPlot{../telemetry_20261205_163836/author_1_PocketQube/localization/Pressure_hPa.png}{Pressure}\hfill
+\SmallPlot{../telemetry_20261205_163836/author_1_PocketQube/metadata/Packet.png}{Packet sequence}
+\caption{Additional localization and packet metadata traces.}\end{figure}
+
+\begin{figure}[H]\centering
+\SmallPlot{../telemetry_20261205_163836/author_1_PocketQube/metadata/Cmd_count.png}{Command count}\hfill
+\SmallPlot{../telemetry_20261205_163836/author_1_PocketQube/drop_window/IMU/magnetometer.png}{Drop-window magnetometer}\hfill
+\SmallPlot{../telemetry_20261205_163836/author_1_PocketQube/drop_window/orientation/Roll_deg.png}{Drop-window roll}
+\caption{Command count and additional drop-window sensor traces.}\end{figure}
+
+\begin{figure}[H]\centering
+\SmallPlot{../telemetry_20261205_163836/author_1_PocketQube/drop_window/orientation/Pitch_deg.png}{Drop-window pitch}\hfill
+\SmallPlot{../telemetry_20261205_163836/author_1_PocketQube/drop_window/orientation/Heading_deg.png}{Drop-window heading}\hfill
+\SmallPlot{../telemetry_20261205_163836/author_1_PocketQube/drop_window/GNSS/GPS_alt_m.png}{Drop-window GNSS altitude}
+\caption{Drop-window orientation and GNSS altitude traces.}\end{figure}
+
+\begin{figure}[H]\centering
+\SmallPlot{../telemetry_20261205_163836/author_1_PocketQube/drop_window/GNSS/GPS_rel_alt_m.png}{Drop-window GNSS relative altitude}
+\caption{Additional drop-window GNSS trace.}\end{figure}
+
+\end{document}
